@@ -49,6 +49,25 @@ the established games (≥25,000 visits): when their daily visits drift down
 and the whole platform is flat, the program answers with an empty list —
 the only answer that scores on such a week.
 
+## Input validation and self-checks
+
+Before any scoring runs, the snapshot is validated against the format the
+bounty rules promise: every game must carry its required fields, ids must be
+`g` followed by digits and unique, `visits` and `favorites` must be
+non-negative integers with favorites at most visits, `avg_session_min` a
+non-negative number, `days_since_release` at least 1, and `daily_visits` a
+list of 1–14 non-negative integers (the brief's example has 7 counts and no
+creator; hidden snapshots have 14 and all eight fields). A snapshot that
+fails validation is refused with a clear error instead of scored.
+
+After ranking, the answer is checked against the rules before it is written:
+at most 10 picks, no repeated id, every pick a game of this snapshot under
+25,000 visits. The ranking itself is computed twice in-process and the two
+results must agree, since the grader runs the entry twice and both runs must
+write the same bytes. A game with no non-zero day in its history is handled
+(rather than crashing on its missing age feature): its trend features are
+zero and its reach and age still come from its record.
+
 ## Verified results
 
 Run on the kit's 13 public examples with the kit's own checker
