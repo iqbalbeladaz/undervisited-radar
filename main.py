@@ -4,11 +4,12 @@
 Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
 /input/<id>.in and writes {"ranked": [...]} (at most 10 eligible game ids,
 likeliest first) to /output/<id>.out. Falls back to argv paths, then
-stdin/stdout, so the same file also runs standalone.
+stdin/stdout, so the same file also runs standalone. Standard library only;
+no network, no randomness, no wall-clock dependence.
 
 Method (verified 5 Dec 2026 on the kit's 13 public examples with the kit's
 own checker: 13/13 pass, total score 11.81/13, lowest practice score 0.704
-against the 0.4 bar; kit checker agrees, e.g. p01 0.7039):
+against the 0.4 bar):
   * per game, robust features of the last 14 daily visits: Theil-Sen slope of
     log daily visits, level (median of the last 3 non-zero days), a
     spike-robust projection of the next 30 days, favorites share, session
@@ -28,14 +29,42 @@ before any scoring runs, and every answer is self-checked before it is
 written: each pick must be an eligible game of this snapshot, each id once,
 at most 10 picks. The ranking itself is run twice in-process and the two
 results must agree, so a non-deterministic answer can never be written.
+
+The 39 model features, in the order the model was fitted on (see
+feature_row() for the same list as code). ``ll`` is log level, ``s`` the
+Theil-Sen slope, ``young`` is 1 when a game has at most 5 days of history,
+``vy`` is 1 when it has at most 3:
+
+    0  ll                13 n_hist            26 ll * young
+    1  s                 14 trend37           27 fav * sess
+    2  s * s             15 log_m3            28 fav * 10 * s * s
+    3  s ** 3            16 decline           29 1 if s > 0.15 else 0
+    4  slope_ols         17 ll * s            30 vy
+    5  log_w2w1          18 s * log_age       31 young
+    6  spike             19 s * fav * 10      32 log_level * fav * 10
+    7  log_last          20 s * sess / 10     33 log projected total
+    8  log_m7            21 s * young         34 log flat 30-day total
+    9  log_need          22 s * vy            35 log projected / 100000
+    10 fav               23 fav * 10 * young  36 effective slope
+    11 sess              24 sess / 10 * young 37 log_level * vy
+    12 log_age           25 fav * 10 * vy     38 eff. slope * log_level
+
+Self-test: ``python3 main.py --self-test`` runs the program over the kit's
+13 public examples in-process and scores each answer with the kit's own
+checker, printing a per-case table. It needs the kit directory (see
+find_kit()); pass a path explicitly with ``--self-test <kit-dir>``.
 """
 
+import glob
 import json
 import math
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 
 # ---------------------------------------------------------------------------
 # constants from the bounty rules
@@ -49,16 +78,29 @@ PROJECTION_DAYS = 30      # days the projection looks ahead
 EMPTY_GATE_DRIFT = -0.115  # established-games drift below which a week
 EMPTY_GATE_RATIO = 0.10    # looks like a "nothing broke out" week, with a
                            # platform ratio below this
+SHRINK_HALF_LIFE = 3.0    # slope shrinkage: n / (n + 3) for n days of data
+SLOPE_CAP = 0.22          # projected daily growth is capped here ...
+SLOPE_FLOOR = -0.05       # ... and floored here
+GROWTH_DECAY = 0.96       # per-day decay of the projected growth factor
+YOUNG_DAYS = 5            # "young" games: at most this many days of history
+VERY_YOUNG_DAYS = 3       # "very young" games: at most this many days
+HOT_SLOPE = 0.15          # slope above which the hot-growth flag is set
+
+SELF_TEST_CASES = ["ex1"] + ["p%02d" % i for i in range(1, 13)]
+KIT_DIRNAME_GLOB = "u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4-kit"
 
 # ---------------------------------------------------------------------------
 # snapshot validation: the rules promise a fixed shape, so refuse anything
 # else loudly instead of scoring garbage and writing a bad answer.
 # The brief's own example is shorter (7 daily counts, no creator), so the
 # checks accept that shape too; hidden snapshots carry all eight fields
-# with exactly 14 daily counts.
+# with exactly 14 daily counts, and a record that carries a creator is
+# held to the full 14-count shape. snapshot_date, when present, must be a
+# calendar date in YYYY-MM-DD form.
 # ---------------------------------------------------------------------------
 
 _ID_RE = re.compile(r"^g\d+$")
+_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _REQUIRED_GAME_FIELDS = (
     "id", "name", "visits", "favorites",
     "avg_session_min", "days_since_release", "daily_visits",
@@ -76,6 +118,23 @@ def _is_int(value):
 
 def _is_number(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _check_daily(game, gid):
+    """Validate one game's daily_visits list (1-14 non-negative ints)."""
+    daily = game["daily_visits"]
+    if not isinstance(daily, list) or not 1 <= len(daily) <= HISTORY_DAYS:
+        _fail("game %s daily_visits is not a list of 1 to %d counts"
+              % (gid, HISTORY_DAYS))
+    if any(not _is_int(v) or v < 0 for v in daily):
+        _fail("game %s daily_visits holds a non-integer or negative count"
+              % gid)
+    # A record that carries a creator is a full hidden-snapshot record, so
+    # it must carry the full 14 daily counts the rules promise for those.
+    if "creator" in game and len(daily) != HISTORY_DAYS:
+        _fail("game %s has a creator but %d daily counts, not %d"
+              % (gid, len(daily), HISTORY_DAYS))
+    return daily
 
 
 def validate_game(game, seen_ids):
@@ -110,22 +169,17 @@ def validate_game(game, seen_ids):
             or game["days_since_release"] < 1):
         _fail("game %s days_since_release is not an integer of at least 1"
               % gid)
-
-    daily = game["daily_visits"]
-    if not isinstance(daily, list) or not 1 <= len(daily) <= HISTORY_DAYS:
-        _fail("game %s daily_visits is not a list of 1 to %d counts"
-              % (gid, HISTORY_DAYS))
-    if any(not _is_int(v) or v < 0 for v in daily):
-        _fail("game %s daily_visits holds a non-integer or negative count"
-              % gid)
+    _check_daily(game, gid)
 
 
 def validate_snapshot(snap):
     """Check the whole snapshot; return it unchanged when it is valid."""
     if not isinstance(snap, dict):
         _fail("snapshot is not a JSON object")
-    if "snapshot_date" in snap and not isinstance(snap["snapshot_date"], str):
-        _fail("snapshot_date is not a string")
+    if "snapshot_date" in snap:
+        if (not isinstance(snap["snapshot_date"], str)
+                or not _DATE_RE.match(snap["snapshot_date"])):
+            _fail("snapshot_date is not a YYYY-MM-DD date string")
     if "games" not in snap or not isinstance(snap["games"], list):
         _fail("snapshot has no games list")
     seen_ids = set()
@@ -135,11 +189,15 @@ def validate_snapshot(snap):
 
 # ---------------------------------------------------------------------------
 # per-game features (must match the features the model was fitted on).
-# Each group below is one named step of the same computation, so the values
-# are exactly the ones the fitted model expects; only the layout changed.
+# The computation is split into named blocks — level, trend, reach,
+# projection — each returning a small dict of named values; feature_row()
+# then assembles the 39-vector in the fitted order. The arithmetic inside
+# each block is the same as the fitted model's training features, so the
+# values are exactly the ones the model expects; only the layout changed.
 # ---------------------------------------------------------------------------
 
-def _theil_sen(xs, ys):
+def _median_slope(xs, ys):
+    """Theil-Sen slope: median of all pairwise slopes of log visits."""
     slopes = []
     n = len(xs)
     for a in range(n):
@@ -149,7 +207,8 @@ def _theil_sen(xs, ys):
     return slopes[len(slopes) // 2] if slopes else 0.0
 
 
-def _ols(xs, ys):
+def _least_squares_slope(xs, ys):
+    """Ordinary least-squares slope of log visits against day index."""
     n = len(xs)
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -159,12 +218,12 @@ def _ols(xs, ys):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def _nonzero_history(daily):
+def _active_days(daily):
     """(day index, visits) pairs for the days the game had any visits."""
     return [(i, v) for i, v in enumerate(daily) if v > 0]
 
 
-def _level_features(daily, nz):
+def _level_block(daily, nz):
     """How big the game is right now, in log visits.
 
     The level is the median of the last 3 non-zero days, so one spike day
@@ -181,7 +240,7 @@ def _level_features(daily, nz):
     }
 
 
-def _trend_features(daily, nz):
+def _trend_block(daily, nz):
     """How the game is moving: slopes, week-over-week growth, spike check.
 
     Theil-Sen (median of pairwise slopes) and OLS slopes of log daily
@@ -203,8 +262,8 @@ def _trend_features(daily, nz):
     else:
         trend37 = 0.0
     return {
-        "slope_ts": _theil_sen(xs, ys),
-        "slope_ols": _ols(xs, ys),
+        "slope_ts": _median_slope(xs, ys),
+        "slope_ols": _least_squares_slope(xs, ys),
         "log_w2w1": math.log(max(w2, 1) / max(w1, 1)),
         "spike": max(v for _, v in nz[-7:]) / max(med, 1),
         "trend37": trend37,
@@ -212,118 +271,136 @@ def _trend_features(daily, nz):
     }
 
 
-def _reach_features(game):
-    """How far the game still has to go to reach 100,000 visits, and its age."""
+def _reach_block(game):
+    """How far the game still has to go to reach 100,000 visits, and age."""
     return {
         "log_need": math.log(max(BREAKOUT_TARGET - game["visits"], 1)),
         "log_age": math.log(max(game["days_since_release"], 1)),
     }
 
 
-def game_features(g):
-    """Robust per-game features from one game record."""
-    d = g["daily_visits"]
-    nz = _nonzero_history(d)
-    f = {
-        "visits": g["visits"],
-        "fav": g["favorites"] / max(g["visits"], 1),
-        "sess": g["avg_session_min"],
-        "age": g["days_since_release"],
+def game_features(game):
+    """Robust per-game features from one game record.
+
+    Returns a dict of the named base features (level, trend, reach, plus
+    the raw record fields the model uses). A game with no non-zero day in
+    its window is flat at zero: every trend and level feature is 0, but
+    reach and age still come from the record itself.
+    """
+    daily = game["daily_visits"]
+    nz = _active_days(daily)
+    feats = {
+        "visits": game["visits"],
+        "fav": game["favorites"] / max(game["visits"], 1),
+        "sess": game["avg_session_min"],
+        "age": game["days_since_release"],
         "n_hist": len(nz),
     }
     if not nz:
-        # No non-zero day in the window: the game is flat at zero, so every
-        # trend and level feature is 0, but reach and age still come from
-        # the record itself. (The earlier layout left log_age and trend37
-        # unset here, which crashed on such a game; this fills them in.)
-        f.update({
+        feats.update({
             "log_level": 0.0, "slope_ts": 0.0, "slope_ols": 0.0,
             "log_w2w1": 0.0, "spike": 0.0, "log_last": 0.0, "log_m7": 0.0,
             "log_m3": 0.0, "trend37": 0.0, "decline": 0.0,
         })
-        f.update(_reach_features(g))
-        return f
-    f.update(_level_features(d, nz))
-    f.update(_trend_features(d, nz))
-    f.update(_reach_features(g))
-    return f
+        feats.update(_reach_block(game))
+        return feats
+    feats.update(_level_block(daily, nz))
+    feats.update(_trend_block(daily, nz))
+    feats.update(_reach_block(game))
+    return feats
 
 
-def _shrunk_slope(slope_raw, n_hist):
+def _shrink_slope(slope_raw, n_hist):
     """The Theil-Sen slope, shrunk toward zero and capped.
 
     A short history makes a steep slope less trustworthy, so the slope is
     scaled by n / (n + 3); it is then capped at 0.22 a day (and floored at
     -0.05) so a short hot streak cannot project absurd totals.
     """
-    return max(-0.05, min(slope_raw * n_hist / (n_hist + 3.0), 0.22))
+    return max(SLOPE_FLOOR,
+               min(slope_raw * n_hist / (n_hist + SHRINK_HALF_LIFE),
+                   SLOPE_CAP))
 
 
-def _projected_total(level, slope):
+def _grow_total(level, slope):
     """Sum of the next 30 days if daily visits grow at `slope`, decaying.
 
     Each day's growth factor decays by 0.96 per day, so the projection
     flattens out instead of compounding forever.
     """
-    tot = 0.0
-    v = level
+    total = 0.0
+    value = level
     for k in range(PROJECTION_DAYS):
-        v *= math.exp(slope * (0.96 ** k))
-        tot += v
-    return tot
+        value *= math.exp(slope * (GROWTH_DECAY ** k))
+        total += value
+    return total
 
 
-def projection_features(g, f):
+def projection_block(game, feats):
     """Shrunk, capped exponential projection of the next 30 days.
 
     Returns (log of the projected total visits, log of the flat 30-day
     total at today's level, log of the projected total over the 100,000
     target, the effective slope used, the level itself).
     """
-    d = g["daily_visits"]
-    nz = [v for v in d if v > 0]
-    level = math.exp(f["log_level"]) if nz else 0.0
-    s_raw = f["slope_ts"]
+    daily = game["daily_visits"]
+    nz = [v for v in daily if v > 0]
+    level = math.exp(feats["log_level"]) if nz else 0.0
+    s_raw = feats["slope_ts"]
     n = len(nz)
-    s = _shrunk_slope(s_raw, n)
-    tot = _projected_total(level, s)
-    proj_g = g["visits"] + tot
-    proj_f = g["visits"] + PROJECTION_DAYS * level
+    s = _shrink_slope(s_raw, n)
+    tot = _grow_total(level, s)
+    proj_g = game["visits"] + tot
+    proj_f = game["visits"] + PROJECTION_DAYS * level
     return (math.log(max(proj_g, 1)), math.log(max(proj_f, 1)),
             math.log(max(proj_g, 1) / float(BREAKOUT_TARGET)), s, level)
 
 
-def expand(g, f):
-    """The 39 model features, in the order the model was fitted on."""
-    ll = f["log_level"]
-    s = f["slope_ts"]
-    young = 1.0 if f["n_hist"] <= 5 else 0.0
-    vy = 1.0 if f["n_hist"] <= 3 else 0.0
-    pg, pf, pgr, s_eff, level = projection_features(g, f)
+def feature_row(game, feats):
+    """The 39 model features, in the order the model was fitted on.
+
+    ``ll`` is the log level, ``s`` the Theil-Sen slope; ``young`` flags
+    games with at most 5 days of history and ``vy`` those with at most 3.
+    The interaction terms let the trees treat young games' steep early
+    slopes, favorites share and session length differently from older
+    games, and the projection terms carry the reachability view: whether
+    the game's own growth curve can plausibly add the visits it still
+    needs to reach 100,000 within 30 days.
+    """
+    ll = feats["log_level"]
+    s = feats["slope_ts"]
+    young = 1.0 if feats["n_hist"] <= YOUNG_DAYS else 0.0
+    vy = 1.0 if feats["n_hist"] <= VERY_YOUNG_DAYS else 0.0
+    pg, pf, pgr, s_eff, level = projection_block(game, feats)
     log_level = math.log(max(level, 1))
     return [
-        ll, s, s * s, s ** 3, f["slope_ols"], f["log_w2w1"], f["spike"],
-        f["log_last"], f["log_m7"], f["log_need"], f["fav"], f["sess"],
-        f["log_age"], f["n_hist"], f["trend37"], f["log_m3"], f["decline"],
-        ll * s, s * f["log_age"], s * f["fav"] * 10, s * f["sess"] / 10,
-        s * young, s * vy, f["fav"] * 10 * young, f["sess"] / 10 * young,
-        f["fav"] * 10 * vy, ll * young, f["fav"] * f["sess"],
-        f["fav"] * 10 * s * s, 1.0 if s > 0.15 else 0.0, vy, young,
-        f["log_level"] * f["fav"] * 10,
+        ll, s, s * s, s ** 3, feats["slope_ols"], feats["log_w2w1"],
+        feats["spike"], feats["log_last"], feats["log_m7"],
+        feats["log_need"], feats["fav"], feats["sess"], feats["log_age"],
+        feats["n_hist"], feats["trend37"], feats["log_m3"],
+        feats["decline"], ll * s, s * feats["log_age"],
+        s * feats["fav"] * 10, s * feats["sess"] / 10, s * young, s * vy,
+        feats["fav"] * 10 * young, feats["sess"] / 10 * young,
+        feats["fav"] * 10 * vy, ll * young, feats["fav"] * feats["sess"],
+        feats["fav"] * 10 * s * s, 1.0 if s > HOT_SLOPE else 0.0, vy,
+        young, feats["log_level"] * feats["fav"] * 10,
         pg, pf, pgr, s_eff, log_level * vy, s_eff * log_level,
     ]
 
+# ---------------------------------------------------------------------------
+# week-level signals: is this a week where nothing broke out?
+# ---------------------------------------------------------------------------
 
 def _established_drift(big_games):
     """Median log week-2/week-1 ratio over the established (>= 25k) games."""
-    w = []
-    for g in big_games:
-        d = g["daily_visits"]
-        a = sum(d[:7]) / 7
-        b = sum(d[7:]) / 7
-        if a > 0 and b > 0:
-            w.append(math.log(b / a))
-    return statistics.median(w) if w else 0.0
+    ratios = []
+    for game in big_games:
+        daily = game["daily_visits"]
+        first_week = sum(daily[:7]) / 7
+        second_week = sum(daily[7:]) / 7
+        if first_week > 0 and second_week > 0:
+            ratios.append(math.log(second_week / first_week))
+    return statistics.median(ratios) if ratios else 0.0
 
 
 def _platform_ratio(games):
@@ -333,22 +410,35 @@ def _platform_ratio(games):
     return math.log(max(tot_last, 1) / max(tot_first, 1))
 
 
-def week_features(snap):
+def week_signals(snap):
     """Platform drift from the established games (>= 25k visits).
 
     Returns (median established-games drift, whole-platform ratio). Both
     drift down on a "nothing broke out" week, which is what the empty-list
-    gate in rank_snapshot reads.
+    gate in rank_once() reads.
     """
     games = snap["games"]
     big = [g for g in games if g["visits"] >= MAX_VISITS]
     return _established_drift(big), _platform_ratio(games)
 
+
+def looks_empty_week(snap):
+    """True when both week signals sit below the empty-week thresholds.
+
+    A week where nothing broke out is slower and weaker still: the
+    established games drift down and the whole platform is flat. Only an
+    empty list scores on such a week, so the thresholds are the levels
+    every breakout week in the practice set cleared.
+    """
+    drift, ratio = week_signals(snap)
+    return drift < EMPTY_GATE_DRIFT and ratio < EMPTY_GATE_RATIO
+
 # ---------------------------------------------------------------------------
 # fitted model (gradient-boosted trees, applied with the standard library)
 # ---------------------------------------------------------------------------
 
-def _load_model():
+def load_model():
+    """Load model.json from beside this file (or the working directory)."""
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.path.join(here, "model.json"),
@@ -362,37 +452,40 @@ def _load_model():
     raise FileNotFoundError("model.json not found beside main.py")
 
 
-def _apply_tree(z, node):
+def _walk_tree(z, node):
+    """Follow one fitted tree down to its leaf value for row z."""
     while "v" not in node:
         node = node["l"] if z[node["j"]] <= node["t"] else node["r"]
     return node["v"]
 
 
-def _ensemble_probability(x, model):
+def _seed_probability(x, seed_model):
+    """Breakout probability of one feature row under one fitted seed."""
+    mu = seed_model["mu"]
+    sd = seed_model["sd"]
+    z = [(v - mu[j]) / sd[j] for j, v in enumerate(x)]
+    total = seed_model["base"]
+    for tree in seed_model["trees"]:
+        total += seed_model["lr"] * _walk_tree(z, tree)
+    total = max(-30.0, min(30.0, total))
+    return 1.0 / (1.0 + math.exp(-total))
+
+
+def ensemble_probability(x, model):
     """Mean breakout probability of one feature row over the seeded trees."""
-    ps = []
-    for m in model["models"]:
-        mu = m["mu"]
-        sd = m["sd"]
-        z = [(v - mu[j]) / sd[j] for j, v in enumerate(x)]
-        total = m["base"]
-        for tree in m["trees"]:
-            total += m["lr"] * _apply_tree(z, tree)
-        total = max(-30.0, min(30.0, total))
-        ps.append(1.0 / (1.0 + math.exp(-total)))
-    return sum(ps) / len(ps)
+    probs = [_seed_probability(x, m) for m in model["models"]]
+    return sum(probs) / len(probs)
 
 
 def predict_probabilities(feature_rows, model):
     """Breakout probability for each feature row, in row order."""
-    return [_ensemble_probability(x, model) for x in feature_rows]
-
+    return [ensemble_probability(x, model) for x in feature_rows]
 
 # ---------------------------------------------------------------------------
 # list-length choice: maximise the expected checker score
 # ---------------------------------------------------------------------------
 
-_W = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
+_RANK_WEIGHTS = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
 
 
 def _poisson_pmf(lam, t):
@@ -401,7 +494,7 @@ def _poisson_pmf(lam, t):
     return math.exp(-lam + t * math.log(lam) - math.lgamma(t + 1))
 
 
-def choose_k(probs):
+def choose_list_length(probs):
     """Best list length k (0..10) under a Poisson model of breakout count.
 
     A pick at rank i is worth 1 / log2(i + 1) when it is a breakout, and
@@ -411,15 +504,15 @@ def choose_k(probs):
     is the sum of the probabilities; the denominator is averaged over a
     Poisson with that mean, truncated at 30.
     """
-    ps = sorted(probs, reverse=True)
+    ranked = sorted(probs, reverse=True)
     lam = float(sum(probs))
     best_k, best_s = 0, _poisson_pmf(lam, 0)
-    for k in range(1, min(MAX_PICKS, len(ps)) + 1):
-        gain = sum(ps[i] * _W[i] for i in range(k))
+    for k in range(1, min(MAX_PICKS, len(ranked)) + 1):
+        gain = sum(ranked[i] * _RANK_WEIGHTS[i] for i in range(k))
         einv = 0.0
         for t in range(0, 31):
             n = max(k, min(t, MAX_PICKS))
-            einv += _poisson_pmf(lam, t) / sum(_W[:n])
+            einv += _poisson_pmf(lam, t) / sum(_RANK_WEIGHTS[:n])
         s = gain * einv
         if s > best_s:
             best_s, best_k = s, k
@@ -429,35 +522,30 @@ def choose_k(probs):
 # ranking, with the answer self-checked before it leaves the program
 # ---------------------------------------------------------------------------
 
-def _rank_once(snap, model):
+def rank_once(snap, model):
     """One ranking pass over a validated snapshot (no checks of its own)."""
     games = snap.get("games", [])
-    drift, ratio = week_features(snap)
-    # A week where nothing broke out is slower and weaker still: the
-    # established games drift down and the whole platform is flat. Only an
-    # empty list scores on such a week, so answer empty when both drift
-    # signals sit below the levels every breakout week in practice cleared.
-    empty_gate = drift < EMPTY_GATE_DRIFT and ratio < EMPTY_GATE_RATIO
-    if empty_gate:
+    if looks_empty_week(snap):
         return []
     rows = []
-    for g in games:
-        if g["visits"] >= MAX_VISITS:
+    for game in games:
+        if game["visits"] >= MAX_VISITS:
             continue
-        f = game_features(g)
-        x = [0.0 if not math.isfinite(v) else v for v in expand(g, f)]
-        rows.append((g["id"], x))
+        feats = game_features(game)
+        row = [0.0 if not math.isfinite(v) else v
+               for v in feature_row(game, feats)]
+        rows.append((game["id"], row))
     if not rows:
         return []
-    probs = predict_probabilities([x for _, x in rows], model)
+    probs = predict_probabilities([row for _, row in rows], model)
     order = sorted(range(len(rows)), key=lambda i: (-probs[i], rows[i][0]))
-    k = choose_k(probs)
+    k = choose_list_length(probs)
     if k == 0:
         k = 1  # never answer empty on a week the gate did not flag
     return [rows[i][0] for i in order[:k]]
 
 
-def verify_picks(picks, snap):
+def verify_answer(picks, snap):
     """Check an answer against the rules before it is written.
 
     Every pick must be the id of a game in this snapshot, that game must be
@@ -471,8 +559,8 @@ def verify_picks(picks, snap):
     if len(set(picks)) != len(picks):
         raise ValueError("answer repeats a game id")
     by_id = {}
-    for g in snap.get("games", []):
-        by_id[g["id"]] = g
+    for game in snap.get("games", []):
+        by_id[game["id"]] = game
     for pid in picks:
         if pid not in by_id:
             raise ValueError("answer names game %s, not in this snapshot"
@@ -492,13 +580,91 @@ def rank_snapshot(snap, model):
     rules before it is returned.
     """
     validate_snapshot(snap)
-    first = _rank_once(snap, model)
-    second = _rank_once(snap, model)
+    first = rank_once(snap, model)
+    second = rank_once(snap, model)
     if first != second:
         raise RuntimeError("ranking is not deterministic across runs")
-    verify_picks(first, snap)
+    verify_answer(first, snap)
     return first
 
+# ---------------------------------------------------------------------------
+# self-test: run the kit's 13 public examples and score them with the
+# kit's own checker. Used to prove a rewrite kept the scores identical.
+# ---------------------------------------------------------------------------
+
+def find_kit(explicit=None):
+    """Locate the bounty kit directory holding examples/ and the checker."""
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_dir = os.environ.get("MAKEFUN_KIT_DIR")
+    if env_dir:
+        candidates.append(env_dir)
+    home = os.path.expanduser("~")
+    candidates.append(os.path.join(
+        home, "workspace", "makefun", KIT_DIRNAME_GLOB, KIT_DIRNAME_GLOB))
+    candidates.extend(sorted(glob.glob(os.path.join(
+        home, "workspace", "makefun", "*-kit", "*-kit"))))
+    for path in candidates:
+        checker = os.path.join(
+            path, "examples", "reference", "checker", "pack", "main.ts")
+        if os.path.isfile(checker):
+            return path
+    raise FileNotFoundError(
+        "kit not found (looked in MAKEFUN_KIT_DIR and "
+        "~/workspace/makefun/*-kit/*-kit); pass --self-test <kit-dir>")
+
+
+def _checker_score(checker, input_path, reference_path, answer_path):
+    """Run the kit checker once; return (score, bar, passed)."""
+    out = subprocess.run(
+        ["node", checker, input_path, reference_path, answer_path],
+        capture_output=True, text=True, timeout=60, check=False)
+    text = (out.stdout + out.stderr).strip()
+    match = re.search(r"score ([0-9.]+), bar ([0-9.]+): (pass|fail)", text)
+    if not match:
+        raise RuntimeError("checker output not understood: %r" % text)
+    return float(match.group(1)), float(match.group(2)), match.group(3) == "pass"
+
+
+def run_self_test(kit_dir=None):
+    """Score all 13 public examples; print a per-case table; exit code.
+
+    Returns 0 when every case passes its bar, 1 otherwise. The answers
+    are computed in-process (the same rank_snapshot() the grader path
+    uses) and scored by the kit's own checker, so a passing table proves
+    the program as committed reproduces the verified scores.
+    """
+    kit = find_kit(kit_dir)
+    checker = os.path.join(kit, "examples", "reference", "checker",
+                           "pack", "main.ts")
+    if shutil.which("node") is None:
+        print("self-test: node is not on PATH", file=sys.stderr)
+        return 1
+    model = load_model()
+    print("%-5s %8s %5s  %s" % ("case", "score", "bar", "result"))
+    total = 0.0
+    passed = 0
+    with tempfile.TemporaryDirectory(prefix="uv-selftest-") as tmp:
+        for case in SELF_TEST_CASES:
+            input_path = os.path.join(kit, "examples", "input", case + ".in")
+            reference_path = os.path.join(
+                kit, "examples", "reference", case + ".out")
+            answer_path = os.path.join(tmp, case + ".out")
+            with open(input_path, "rb") as fh:
+                snap = json.loads(fh.read().decode("utf-8"))
+            picks = rank_snapshot(snap, model)
+            with open(answer_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ranked": picks}) + "\n")
+            score, bar, ok = _checker_score(
+                checker, input_path, reference_path, answer_path)
+            total += score
+            passed += 1 if ok else 0
+            print("%-5s %8.4f %5.1f  %s"
+                  % (case, score, bar, "pass" if ok else "FAIL"))
+    print("total %.4f/%d, %d/%d pass"
+          % (total, len(SELF_TEST_CASES), passed, len(SELF_TEST_CASES)))
+    return 0 if passed == len(SELF_TEST_CASES) else 1
 
 # ---------------------------------------------------------------------------
 # entry points: /input + /output files, argv paths, or stdin/stdout
@@ -526,11 +692,15 @@ def find_case():
     return sys.stdin.buffer.read(), None
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "--self-test":
+        kit_dir = args[1] if len(args) > 1 else None
+        sys.exit(run_self_test(kit_dir))
     data, out_path = find_case()
     try:
         snap = json.loads(data.decode("utf-8"))
-        model = _load_model()
+        model = load_model()
         picks = rank_snapshot(snap, model)
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
         print("undervisited-radar: %s" % exc, file=sys.stderr)
