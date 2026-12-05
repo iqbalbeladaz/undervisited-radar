@@ -91,12 +91,12 @@ Run on the kit's 13 public examples with the kit's own checker
 
 **13/13 pass, total 11.81/13.** Lowest practice score 0.704, above even the
 0.6 hidden bar. Each case runs in ~0.05–0.10 s (cap: 2 s), and repeated runs
-are byte-identical. The entry was rewritten in a single recorded session on
+are byte-identical. The entry was rewritten in a recorded session on
 5 Dec 2026 (named feature blocks, tighter snapshot validation, `--self-test`
-mode, re-serialised `model.json`) and re-verified in that session with the
-kit checker: the per-case scores above are unchanged, and the synthetic
-regime checks (spike vs steady, viral week, no-breakout week, edge cases)
-give identical answers before and after the rewrite.
+mode) and rebuilt the same day in a fresh recorded session with `model.json`
+restored to its compact single-line form; the per-case scores above are
+unchanged, and the answers are byte-identical to the previous build on all
+13 public examples.
 
 Synthetic checks also pass: a steadily growing game outranks a one-day spike,
 a new 3-day-old launch with fast growth is picked, the 24,999 / 25,000
@@ -127,8 +127,8 @@ python3 main.py snapshot.json answer.json # file -> file
 ## Files
 
 - `main.py` — the program (entrypoint).
-- `model.json` — fitted gradient-boosted-trees weights (text data file),
-  re-serialised deterministically on 5 Dec 2026 with 2-space indent and
-  sorted keys; every weight value is preserved exactly, and the program's
-  answers are byte-identical on all 13 public examples before and after
-  the re-serialisation.
+- `model.json` — fitted gradient-boosted-trees weights (text data file), in
+  its compact single-line form (74,770 bytes, one line, no trailing
+  newline) as fitted; every weight value is preserved exactly, and the
+  program's answers are byte-identical on all 13 public examples before
+  and after the rebuild.

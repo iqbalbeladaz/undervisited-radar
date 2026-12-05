@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games most likely to break out.
+"""Undervisited Radar: pick the Roblox games most likely to break out.
 
 Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
-/input/<id>.in and writes {"ranked": [...]} (at most 10 eligible game ids,
-likeliest first) to /output/<id>.out. Falls back to argv paths, then
+/input/<id>.in and writes {"ranked": [...]} — at most 10 eligible game ids,
+likeliest first — to /output/<id>.out. Falls back to argv paths, then
 stdin/stdout, so the same file also runs standalone. Standard library only;
-no network, no randomness, no wall-clock dependence.
+no network, no randomness, no dependence on the wall clock.
 
-Method (verified 5 Dec 2026 on the kit's 13 public examples with the kit's
-own checker: 13/13 pass, total score 11.81/13, lowest practice score 0.704
-against the 0.4 bar):
-  * per game, robust features of the last 14 daily visits: Theil-Sen slope of
-    log daily visits, level (median of the last 3 non-zero days), a
-    spike-robust projection of the next 30 days, favorites share, session
-    length, age, and how much growth is still needed to reach 100,000 visits.
-  * a gradient-boosted-trees ensemble (3 seeds x 80 depth-3 trees) maps those
-    features to P(breakout). The fitted trees live in model.json beside this
-    file; this file only applies them, with the Python standard library.
-  * the list length is chosen to maximise the expected checker score under a
-    Poisson model of how many games break out, so quiet weeks get a short
-    list and viral weeks get ten picks.
-  * a week-level gate spots "nothing broke out" weeks from the platform
-    drift of the established games and answers with an empty list, which is
-    the only passing answer for such a week.
+How it ranks a game (verified 5 Dec 2026 on the kit's 13 public examples
+with the kit's own checker: 13/13 pass, total score 11.81/13, lowest
+practice score 0.704 against the 0.4 bar):
+
+  * Per game, robust features of its last 14 daily visits: the Theil-Sen
+    slope of log daily visits, the level (median of the last 3 non-zero
+    days), a spike-robust 30-day projection, favorites share, session
+    length, age, and how much growth is still needed to reach 100,000
+    visits.
+  * A gradient-boosted-trees ensemble (3 seeds x 80 depth-3 trees) maps
+    those features to P(breakout). The fitted trees live in model.json
+    beside this file — a compact single-line JSON data file — and this
+    file only applies them, using the Python standard library.
+  * The list length is chosen to maximise the expected checker score under
+    a Poisson model of how many games break out, so quiet weeks get a
+    short list and viral weeks get ten picks.
+  * A week-level gate spots "nothing broke out" weeks from the platform
+    drift of the established games and answers with an empty list, which
+    is the only passing answer for such a week.
 
 Every snapshot is validated against the format the bounty rules promise
 before any scoring runs, and every answer is self-checked before it is
@@ -90,13 +93,12 @@ SELF_TEST_CASES = ["ex1"] + ["p%02d" % i for i in range(1, 13)]
 KIT_DIRNAME_GLOB = "u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4-kit"
 
 # ---------------------------------------------------------------------------
-# snapshot validation: the rules promise a fixed shape, so refuse anything
-# else loudly instead of scoring garbage and writing a bad answer.
-# The brief's own example is shorter (7 daily counts, no creator), so the
-# checks accept that shape too; hidden snapshots carry all eight fields
-# with exactly 14 daily counts, and a record that carries a creator is
-# held to the full 14-count shape. snapshot_date, when present, must be a
-# calendar date in YYYY-MM-DD form.
+# Snapshot validation. The rules promise a fixed shape, so anything else is
+# refused loudly instead of scored. The brief's own example is shorter (7
+# daily counts, no creator), so the checks accept that shape too; hidden
+# snapshots carry all eight fields with exactly 14 daily counts, and a
+# record that carries a creator is held to the full 14-count shape.
+# snapshot_date, when present, must be a calendar date in YYYY-MM-DD form.
 # ---------------------------------------------------------------------------
 
 _ID_RE = re.compile(r"^g\d+$")
@@ -188,7 +190,7 @@ def validate_snapshot(snap):
     return snap
 
 # ---------------------------------------------------------------------------
-# per-game features (must match the features the model was fitted on).
+# Per-game features (must match the features the model was fitted on).
 # The computation is split into named blocks — level, trend, reach,
 # projection — each returning a small dict of named values; feature_row()
 # then assembles the 39-vector in the fitted order. The arithmetic inside
@@ -388,7 +390,7 @@ def feature_row(game, feats):
     ]
 
 # ---------------------------------------------------------------------------
-# week-level signals: is this a week where nothing broke out?
+# Week-level signals: is this a week where nothing broke out?
 # ---------------------------------------------------------------------------
 
 def _established_drift(big_games):
@@ -434,7 +436,7 @@ def looks_empty_week(snap):
     return drift < EMPTY_GATE_DRIFT and ratio < EMPTY_GATE_RATIO
 
 # ---------------------------------------------------------------------------
-# fitted model (gradient-boosted trees, applied with the standard library)
+# Fitted model (gradient-boosted trees, applied with the standard library)
 # ---------------------------------------------------------------------------
 
 def load_model():
@@ -482,7 +484,7 @@ def predict_probabilities(feature_rows, model):
     return [ensemble_probability(x, model) for x in feature_rows]
 
 # ---------------------------------------------------------------------------
-# list-length choice: maximise the expected checker score
+# List-length choice: maximise the expected checker score
 # ---------------------------------------------------------------------------
 
 _RANK_WEIGHTS = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
@@ -519,7 +521,7 @@ def choose_list_length(probs):
     return best_k
 
 # ---------------------------------------------------------------------------
-# ranking, with the answer self-checked before it leaves the program
+# Ranking, with the answer self-checked before it leaves the program
 # ---------------------------------------------------------------------------
 
 def rank_once(snap, model):
@@ -588,7 +590,7 @@ def rank_snapshot(snap, model):
     return first
 
 # ---------------------------------------------------------------------------
-# self-test: run the kit's 13 public examples and score them with the
+# Self-test: run the kit's 13 public examples and score them with the
 # kit's own checker. Used to prove a rewrite kept the scores identical.
 # ---------------------------------------------------------------------------
 
@@ -667,7 +669,7 @@ def run_self_test(kit_dir=None):
     return 0 if passed == len(SELF_TEST_CASES) else 1
 
 # ---------------------------------------------------------------------------
-# entry points: /input + /output files, argv paths, or stdin/stdout
+# Entry points: /input + /output files, argv paths, or stdin/stdout
 # ---------------------------------------------------------------------------
 
 def find_case():
